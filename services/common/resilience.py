@@ -28,8 +28,54 @@ NODE_ID = os.environ.get("NODE_ID", "unknown-node")
 SERVICE_NAME = os.environ.get("SERVICE_NAME", "unknown-service")
 REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
 REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+DB_PROBE_TIMEOUT = float(os.environ.get("DB_PROBE_TIMEOUT", "0.25"))
+DB_FAIL_FAST_TTL = float(os.environ.get("DB_FAIL_FAST_TTL", "2.0"))
+REDIS_FAIL_FAST_TTL = float(os.environ.get("REDIS_FAIL_FAST_TTL", "2.0"))
 
 _redis_client: Optional[redis.Redis] = None
+_state_lock = threading.Lock()
+_db_down_until: dict[str, float] = {}
+_redis_down_until: float = 0.0
+
+
+def _is_db_in_cooldown(alias: str) -> bool:
+    with _state_lock:
+        return time.monotonic() < _db_down_until.get(alias, 0.0)
+
+
+def _mark_db_down(alias: str) -> None:
+    with _state_lock:
+        _db_down_until[alias] = time.monotonic() + DB_FAIL_FAST_TTL
+
+
+def _mark_db_up(alias: str) -> None:
+    with _state_lock:
+        _db_down_until.pop(alias, None)
+
+
+def _is_redis_in_cooldown() -> bool:
+    with _state_lock:
+        return time.monotonic() < _redis_down_until
+
+
+def _mark_redis_down() -> None:
+    global _redis_down_until
+    with _state_lock:
+        _redis_down_until = time.monotonic() + REDIS_FAIL_FAST_TTL
+
+
+def _mark_redis_up() -> None:
+    global _redis_down_until
+    with _state_lock:
+        _redis_down_until = 0.0
+
+
+def _probe_db_tcp(alias: str, timeout: float = DB_PROBE_TIMEOUT) -> None:
+    conn = connections[alias]
+    host = conn.settings_dict.get("HOST", "localhost")
+    port = int(conn.settings_dict.get("PORT", 5432))
+    with socket.create_connection((host, port), timeout=timeout):
+        pass
 
 
 def get_redis_client() -> redis.Redis:
@@ -39,36 +85,48 @@ def get_redis_client() -> redis.Redis:
             host=REDIS_HOST,
             port=REDIS_PORT,
             decode_responses=True,
-            socket_connect_timeout=0.5,
-            socket_timeout=0.5,
+            socket_connect_timeout=0.25,
+            socket_timeout=0.35,
         )
     return _redis_client
 
 
-def cache_get(key: str) -> Optional[Any]:
+def cache_get(key: str, ignore_cooldown: bool = False) -> Optional[Any]:
+    if not ignore_cooldown and _is_redis_in_cooldown():
+        return None
     try:
         raw = get_redis_client().get(key)
+        _mark_redis_up()
         if raw is not None:
             return json.loads(raw)
     except Exception as exc:
+        _mark_redis_down()
         logger.warning("Redis GET fallo para %s: %s", key, exc)
     return None
 
 
 def cache_set(key: str, value: Any, ttl: int = 3600) -> None:
+    if _is_redis_in_cooldown():
+        return
     try:
         get_redis_client().setex(key, ttl, json.dumps(value, default=str))
+        _mark_redis_up()
     except Exception as exc:
+        _mark_redis_down()
         logger.warning("Redis SET fallo para %s: %s", key, exc)
 
 
 def cache_delete_prefix(prefix: str) -> None:
+    if _is_redis_in_cooldown():
+        return
     try:
         client = get_redis_client()
         keys = list(client.scan_iter(match=f"{prefix}*"))
         if keys:
             client.delete(*keys)
+        _mark_redis_up()
     except Exception as exc:
+        _mark_redis_down()
         logger.warning("Redis DELETE prefix fallo para %s: %s", prefix, exc)
 
 
@@ -93,31 +151,39 @@ def resilient_read(
     Retorna: (data, source, degraded)
     """
     # 1. Intentar Read Replica
-    token = db_read_override.set("replica")
-    try:
-        data = query_fn("replica")
-        cache_set(cache_key, data, ttl=ttl)
-        return data, "postgres-replica", False
-    except (OperationalError, InterfaceError, DatabaseError) as exc:
-        logger.warning("[%s] Fallo lectura en postgres-replica, failover a primary: %s", NODE_ID, exc)
-        _close_broken_connection("replica")
-    finally:
-        db_read_override.reset(token)
+    if not _is_db_in_cooldown("replica"):
+        token = db_read_override.set("replica")
+        try:
+            _probe_db_tcp("replica")
+            data = query_fn("replica")
+            _mark_db_up("replica")
+            cache_set(cache_key, data, ttl=ttl)
+            return data, "postgres-replica", False
+        except (OSError, OperationalError, InterfaceError, DatabaseError) as exc:
+            logger.warning("[%s] Fallo lectura en postgres-replica, failover a primary: %s", NODE_ID, exc)
+            _close_broken_connection("replica")
+            _mark_db_down("replica")
+        finally:
+            db_read_override.reset(token)
 
     # 2. Failover automático a Primary
-    token = db_read_override.set("default")
-    try:
-        data = query_fn("default")
-        cache_set(cache_key, data, ttl=ttl)
-        return data, "postgres-primary-failover", False
-    except (OperationalError, InterfaceError, DatabaseError) as exc:
-        logger.error("[%s] Fallo lectura en postgres-primary, intentando fallback a Redis: %s", NODE_ID, exc)
-        _close_broken_connection("default")
-    finally:
-        db_read_override.reset(token)
+    if not _is_db_in_cooldown("default"):
+        token = db_read_override.set("default")
+        try:
+            _probe_db_tcp("default")
+            data = query_fn("default")
+            _mark_db_up("default")
+            cache_set(cache_key, data, ttl=ttl)
+            return data, "postgres-primary-failover", False
+        except (OSError, OperationalError, InterfaceError, DatabaseError) as exc:
+            logger.error("[%s] Fallo lectura en postgres-primary, intentando fallback a Redis: %s", NODE_ID, exc)
+            _close_broken_connection("default")
+            _mark_db_down("default")
+        finally:
+            db_read_override.reset(token)
 
     # 3. Fallback a Redis (Modo Degradado)
-    cached = cache_get(cache_key)
+    cached = cache_get(cache_key, ignore_cooldown=True)
     if cached is not None:
         return cached, "redis-cache", True
 
@@ -223,17 +289,16 @@ class CircuitBreaker:
 def _check_db(alias: str) -> dict:
     start = time.monotonic()
     try:
+        _probe_db_tcp(alias)
         conn = connections[alias]
-        host = conn.settings_dict.get("HOST", "localhost")
-        port = int(conn.settings_dict.get("PORT", 5432))
-        with socket.create_connection((host, port), timeout=0.4):
-            pass
         with conn.cursor() as cursor:
             cursor.execute("SELECT 1")
             cursor.fetchone()
+        _mark_db_up(alias)
         return {"status": "up", "latency_ms": round((time.monotonic() - start) * 1000, 2)}
     except Exception as exc:
         _close_broken_connection(alias)
+        _mark_db_down(alias)
         return {"status": "down", "error": str(exc)[:140]}
 
 
@@ -241,8 +306,10 @@ def _check_redis() -> dict:
     start = time.monotonic()
     try:
         get_redis_client().ping()
+        _mark_redis_up()
         return {"status": "up", "latency_ms": round((time.monotonic() - start) * 1000, 2)}
     except Exception as exc:
+        _mark_redis_down()
         return {"status": "down", "error": str(exc)[:140]}
 
 
