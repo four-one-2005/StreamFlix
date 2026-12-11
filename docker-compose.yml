@@ -1,0 +1,238 @@
+services:
+  postgres-primary:
+    image: postgres:16-alpine
+    container_name: streamflix-postgres-primary
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_REPLICATOR_USER: ${POSTGRES_REPLICATOR_USER}
+      POSTGRES_REPLICATOR_PASSWORD: ${POSTGRES_REPLICATOR_PASSWORD}
+    volumes:
+      - pg_primary_data:/var/lib/postgresql/data
+      - ./db/primary/01-replication.sh:/docker-entrypoint-initdb.d/01-replication.sh:ro
+      - ./db/primary/02-streamflix.sql:/docker-entrypoint-initdb.d/02-streamflix.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.10
+
+  postgres-replica:
+    image: postgres:16-alpine
+    container_name: streamflix-postgres-replica
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    environment:
+      POSTGRES_PRIMARY_HOST: postgres-primary
+      POSTGRES_PRIMARY_PORT: 5432
+      POSTGRES_REPLICATOR_USER: ${POSTGRES_REPLICATOR_USER}
+      POSTGRES_REPLICATOR_PASSWORD: ${POSTGRES_REPLICATOR_PASSWORD}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pg_replica_data:/var/lib/postgresql/data
+      - ./db/replica/entrypoint-replica.sh:/scripts/entrypoint-replica.sh:ro
+    entrypoint:
+      - /bin/bash
+      - -c
+      - "sed 's/\\r$//' /scripts/entrypoint-replica.sh > /tmp/entrypoint-replica.sh && chmod +x /tmp/entrypoint-replica.sh && /tmp/entrypoint-replica.sh"
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.11
+
+  redis:
+    image: redis:7-alpine
+    container_name: streamflix-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.12
+
+  catalogo-1:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    image: streamflix-django:latest
+    container_name: streamflix-catalogo-1
+    environment: &django_env
+      SERVICE_NAME: catalogo
+      NODE_ID: catalogo-1
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PRIMARY_HOST: postgres-primary
+      POSTGRES_REPLICA_HOST: postgres-replica
+      REDIS_HOST: ${REDIS_HOST}
+      REDIS_PORT: ${REDIS_PORT}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+      DJANGO_DEBUG: ${DJANGO_DEBUG}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
+      CIRCUIT_BREAKER_FAILURE_THRESHOLD: ${CIRCUIT_BREAKER_FAILURE_THRESHOLD}
+      CIRCUIT_BREAKER_RECOVERY_TIMEOUT: ${CIRCUIT_BREAKER_RECOVERY_TIMEOUT}
+      INTERACCIONES_BASE_URL: ${INTERACCIONES_BASE_URL}
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/catalogo/health/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.21
+
+  catalogo-2:
+    image: streamflix-django:latest
+    container_name: streamflix-catalogo-2
+    environment:
+      <<: *django_env
+      SERVICE_NAME: catalogo
+      NODE_ID: catalogo-2
+    depends_on:
+      - catalogo-1
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/catalogo/health/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.22
+
+  usuarios-1:
+    image: streamflix-django:latest
+    container_name: streamflix-usuarios-1
+    environment:
+      <<: *django_env
+      SERVICE_NAME: usuarios
+      NODE_ID: usuarios-1
+    depends_on:
+      - catalogo-1
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/usuarios/health/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.31
+
+  usuarios-2:
+    image: streamflix-django:latest
+    container_name: streamflix-usuarios-2
+    environment:
+      <<: *django_env
+      SERVICE_NAME: usuarios
+      NODE_ID: usuarios-2
+    depends_on:
+      - catalogo-1
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/usuarios/health/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.32
+
+  interacciones-1:
+    image: streamflix-django:latest
+    container_name: streamflix-interacciones-1
+    environment:
+      <<: *django_env
+      SERVICE_NAME: interacciones
+      NODE_ID: interacciones-1
+    depends_on:
+      - catalogo-1
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/interacciones/health/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.41
+
+  interacciones-2:
+    image: streamflix-django:latest
+    container_name: streamflix-interacciones-2
+    environment:
+      <<: *django_env
+      SERVICE_NAME: interacciones
+      NODE_ID: interacciones-2
+    depends_on:
+      - catalogo-1
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/interacciones/health/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.42
+
+  ops-controller:
+    image: python:3.12-alpine
+    container_name: streamflix-ops
+    command: ["python", "/app/app.py"]
+    volumes:
+      - ./services/ops_controller/app.py:/app/app.py:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.50
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: streamflix-nginx
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/html:/usr/share/nginx/html:ro
+    depends_on:
+      - ops-controller
+      - catalogo-1
+      - catalogo-2
+      - usuarios-1
+      - usuarios-2
+      - interacciones-1
+      - interacciones-2
+    networks:
+      streamflix-net:
+        ipv4_address: 172.28.0.60
+
+volumes:
+  pg_primary_data:
+  pg_replica_data:
+
+networks:
+  streamflix-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

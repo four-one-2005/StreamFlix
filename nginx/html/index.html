@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StreamFlix — Centro de Control de Alta Disponibilidad (En Vivo)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">STREAMFLIX</span>
+      <span class="subtitle">Centro de Control HA &amp; Tolerancia a Fallos</span>
+    </div>
+
+    <div class="global-status-group">
+      <div id="global-status-pill" class="status-pill ok">
+        <span class="pulse-dot"></span>
+        <span id="global-status-text">SISTEMA OPERATIVO</span>
+      </div>
+      <span id="global-nodes-count" class="nodes-pill">9/9 Contenedores UP</span>
+    </div>
+
+    <nav class="nav-links">
+      <button id="btn-quick-restore" class="btn btn-success btn-sm" title="Encender todos los contenedores">
+        ↺ Restaurar Todo
+      </button>
+      <a href="/api/catalogo/docs/" target="_blank" class="btn-link">Swagger Catálogo</a>
+      <a href="/api/usuarios/docs/" target="_blank" class="btn-link">Swagger Usuarios</a>
+      <a href="/api/interacciones/docs/" target="_blank" class="btn-link">Swagger Interacciones</a>
+    </nav>
+  </header>
+
+  <!-- BARRA DE PESTAÑAS -->
+  <div class="tabs-bar">
+    <div class="tabs-inner">
+      <button class="tab-btn active" data-tab="tab-cluster">🖥️ Clúster &amp; Caídas (Docker)</button>
+      <button class="tab-btn" data-tab="tab-endpoints">🧪 Probador de Endpoints (¿Qué da?)</button>
+      <button class="tab-btn" data-tab="tab-traffic">📈 Tráfico en Vivo &amp; Home</button>
+    </div>
+  </div>
+
+  <main class="container">
+    <div id="toast-container" class="toast-container"></div>
+
+    <!-- ===================================================================== -->
+    <!-- PESTAÑA 1: CLÚSTER & CAÍDAS                                           -->
+    <!-- ===================================================================== -->
+    <div id="tab-cluster" class="tab-pane active">
+      <section class="panel chaos-panel">
+        <div class="panel-header">
+          <div>
+            <h2>1. Pruebas Reales de Caídas y Recuperación (Docker en Vivo)</h2>
+            <p class="panel-desc">Estos botones apagan o encienden contenedores reales de Docker — sin simulaciones.</p>
+          </div>
+          <span id="ops-busy-indicator" class="badge info hidden">Ejecutando acción en Docker...</span>
+        </div>
+
+        <div class="cluster-section-title" style="margin-top:0">Encender / Apagar Réplica Específica (Estado en Vivo — 1 clic)</div>
+        <div id="replica-chaos-grid" class="replica-chaos-grid"></div>
+
+        <div class="cluster-section-title">Escenarios de Caída de Servicios Completos, Bases de Datos y Recuperación</div>
+        <div class="chaos-grid">
+          <button class="chaos-btn" data-scenario="kill-half-cluster">
+            <span class="chaos-title">⚖️ Tumbar 50% API (×3)</span>
+            <span class="chaos-sub">Apaga las 3 réplicas <code>-1</code> → Sigue al 100%</span>
+          </button>
+          <button class="chaos-btn" data-scenario="kill-catalogo">
+            <span class="chaos-title">🧱 Tumbar Catálogo (×2)</span>
+            <span class="chaos-sub">Aislamiento: Usuarios e Interacciones siguen <code>200</code></span>
+          </button>
+          <button class="chaos-btn" data-scenario="kill-usuarios">
+            <span class="chaos-title">👥 Tumbar Usuarios (×2)</span>
+            <span class="chaos-sub">Aislamiento: Catálogo e Interacciones siguen <code>200</code></span>
+          </button>
+          <button class="chaos-btn" data-scenario="kill-interacciones">
+            <span class="chaos-title">🔌 Tumbar Interacciones (×2)</span>
+            <span class="chaos-sub">Abre <code>Circuit Breaker</code> → Home degradado</span>
+          </button>
+          <button class="chaos-btn" data-scenario="kill-pg-primary">
+            <span class="chaos-title">🔥 Tumbar BD Primary</span>
+            <span class="chaos-sub">Lecturas siguen en <code>Replica</code>; POST da 503</span>
+          </button>
+          <button class="chaos-btn" data-scenario="kill-pg-replica">
+            <span class="chaos-title">🗄️ Tumbar BD Read Replica</span>
+            <span class="chaos-sub">Failover de lecturas hacia <code>postgres-primary</code></span>
+          </button>
+          <button class="chaos-btn" data-scenario="kill-pg-all">
+            <span class="chaos-title">💥 Tumbar Todo PostgreSQL</span>
+            <span class="chaos-sub">Apaga Primary + Replica → Fallback vivo a <code>Redis</code></span>
+          </button>
+          <button class="chaos-btn" data-scenario="kill-redis">
+            <span class="chaos-title">🧊 Tumbar Redis Cache</span>
+            <span class="chaos-sub">Sistema sigue operando directo con PostgreSQL</span>
+          </button>
+          <button class="chaos-btn danger" data-scenario="kill-all">
+            <span class="chaos-title">☠️ Caída Total del Clúster</span>
+            <span class="chaos-sub">Apaga los 9 contenedores (API + BD + Redis)</span>
+          </button>
+          <button class="chaos-btn success" data-scenario="restore-all">
+            <span class="chaos-title">✅ Restaurar Todo el Clúster</span>
+            <span class="chaos-sub">Enciende BD, Redis y las 6 réplicas en orden</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>2. Topología en Vivo e Interruptores por Contenedor</h2>
+            <p class="panel-desc">Estado real del motor Docker + Health Check en vivo cada 1.5s. Apaga o enciende cualquier nodo individualmente.</p>
+          </div>
+          <span id="last-poll" class="muted">Conectando...</span>
+        </div>
+
+        <div class="cluster-section-title">Microservicios Django (2 Réplicas por Servicio detrás de Nginx)</div>
+        <div class="nodes-grid" id="api-nodes-grid"></div>
+
+        <div class="cluster-section-title">Capa de Datos y Respaldo (PostgreSQL Primary/Replica + Redis)</div>
+        <div class="deps-grid" id="deps-grid"></div>
+      </section>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- PESTAÑA 2: PROBADOR DE ENDPOINTS (SECCIÓN DEDICADA)                   -->
+    <!-- ===================================================================== -->
+    <div id="tab-endpoints" class="tab-pane">
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Probador en Vivo de Endpoints (¿Qué da y qué no da?)</h2>
+            <p class="panel-desc">Lanza fallos rápidos o prueba cualquier endpoint y mira la respuesta exacta a la derecha sin perderte.</p>
+          </div>
+          <div class="controls">
+            <button id="btn-test-all-ep" class="btn btn-primary">▶ Probar Todos</button>
+            <button id="btn-test-write" class="btn btn-secondary">✍ Probar Escritura (POST)</button>
+            <button id="btn-auto-ep" class="btn btn-ghost">↻ Auto (3s): OFF</button>
+          </div>
+        </div>
+
+        <!-- Interruptores individuales en vivo para apagar/encender cualquier réplica o BD desde aquí -->
+        <div class="quick-nodes-strip">
+          <span class="muted">Encender / Apagar nodo (1 clic):</span>
+          <div id="ep-quick-nodes" class="quick-nodes-list"></div>
+          <button class="mini-chaos chaos-btn success" data-scenario="restore-all">✅ Restaurar Todo</button>
+        </div>
+
+        <div id="ep-summary" class="ep-summary"></div>
+
+        <!-- Vista dividida: Izquierda = Tarjetas de endpoints | Derecha = Inspector JSON fijo -->
+        <div class="ep-split">
+          <div class="ep-grid" id="ep-matrix"></div>
+
+          <aside class="ep-inspector">
+            <div class="ep-inspector-head">
+              <strong id="ep-response-title">Inspector de Respuesta (JSON &amp; Headers)</strong>
+            </div>
+            <div id="ep-response-headers" class="ep-headers-bar">
+              <span class="muted">Haz clic en "Probar" o "{ } Ver JSON" en cualquier tarjeta para ver el resultado aquí.</span>
+            </div>
+            <pre id="ep-response-body" class="ep-json-pre">{
+  "info": "Selecciona un endpoint a la izquierda para inspeccionar su respuesta real."
+}</pre>
+          </aside>
+        </div>
+      </section>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- PESTAÑA 3: TRÁFICO EN VIVO & HOME STREAMFLIX                          -->
+    <!-- ===================================================================== -->
+    <div id="tab-traffic" class="tab-pane">
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Monitor de Tráfico, Latencia y Failover en Tiempo Real</h2>
+            <p class="panel-desc">Observa el latido real de la API, el balanceo entre réplicas y la bitácora de incidentes.</p>
+          </div>
+          <div class="controls">
+            <select id="endpoint-select">
+              <option value="/api/catalogo/peliculas/">GET /api/catalogo/peliculas/ (Catálogo)</option>
+              <option value="/api/catalogo/home/1/">GET /api/catalogo/home/1/ (Home + Circuit Breaker)</option>
+              <option value="/api/usuarios/usuarios/">GET /api/usuarios/usuarios/ (Usuarios)</option>
+              <option value="/api/interacciones/favoritos/?perfil_id=1">GET /api/interacciones/favoritos/ (Interacciones)</option>
+            </select>
+            <select id="speed-select" title="Intervalo de tráfico continuo">
+              <option value="500">Cada 0.5s</option>
+              <option value="1000" selected>Cada 1.0s</option>
+              <option value="2000">Cada 2.0s</option>
+            </select>
+            <button id="btn-toggle-traffic" class="btn btn-primary">▶ Iniciar Tráfico en Vivo</button>
+            <button id="btn-burst" class="btn btn-secondary">Ráfaga ×10</button>
+            <button id="btn-single" class="btn btn-ghost">+1 Req</button>
+            <button id="btn-reset" class="btn btn-ghost">Limpiar</button>
+          </div>
+        </div>
+
+        <div class="metrics-row">
+          <div class="metric-card">
+            <span class="metric-label">Total Peticiones</span>
+            <span class="metric-value" id="m-total">0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Exitosas (200)</span>
+            <span class="metric-value ok" id="m-ok">0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Modo Degradado</span>
+            <span class="metric-value warn" id="m-degraded">0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Errores (5xx / Net)</span>
+            <span class="metric-value err" id="m-err">0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Disponibilidad</span>
+            <span class="metric-value" id="m-avail">100.0%</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Latencia Media</span>
+            <span class="metric-value info-txt" id="m-latency">0 ms</span>
+          </div>
+        </div>
+
+        <div class="telemetry-grid">
+          <div class="chart-card">
+            <div class="chart-header">
+              <h3>Latido en Tiempo Real (Últimas 40 Peticiones)</h3>
+              <div class="legend">
+                <span class="leg-item"><i class="dot ok"></i>200 OK</span>
+                <span class="leg-item"><i class="dot warn"></i>Degradado</span>
+                <span class="leg-item"><i class="dot err"></i>Error</span>
+              </div>
+            </div>
+            <canvas id="live-chart" width="640" height="165"></canvas>
+          </div>
+
+          <div class="bars-card">
+            <div>
+              <h3>Balanceo por Réplica (<code>X-Served-By</code>)</h3>
+              <div id="replica-bars" class="bars-list"><span class="muted">Inicia tráfico para ver distribución</span></div>
+            </div>
+            <div class="bars-divider">
+              <h3>Origen de Datos (<code>X-DB-Source</code>)</h3>
+              <div id="db-bars" class="bars-list"><span class="muted">Inicia tráfico para ver origen BD</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="logs-grid">
+          <div>
+            <h3 class="sub-heading">Registro de Peticiones HTTP</h3>
+            <div class="table-wrapper">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Hora</th>
+                    <th>HTTP</th>
+                    <th>Réplica</th>
+                    <th>Origen BD</th>
+                    <th>Degradado</th>
+                    <th>CB</th>
+                    <th>Latencia</th>
+                  </tr>
+                </thead>
+                <tbody id="log-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div>
+            <h3 class="sub-heading">Bitácora de Incidentes en Vivo</h3>
+            <div id="events-feed" class="events-feed">
+              <div class="event-item info"><span class="ev-time">--:--:--</span> Monitor conectado al clúster Docker.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Vista Previa Real — Home StreamFlix (Circuit Breaker &amp; Fallback)</h2>
+            <p class="panel-desc">Prueba cómo responde la experiencia de usuario ante caídas de Interacciones o PostgreSQL.</p>
+          </div>
+          <div class="controls">
+            <select id="perfil-select">
+              <option value="1">Perfil 1 — Juan (ADULTO)</option>
+              <option value="2">Perfil 2 — Kids (INFANTIL)</option>
+              <option value="3">Perfil 3 — Maria (ADULTO)</option>
+            </select>
+            <button id="btn-load-home" class="btn btn-primary">↻ Consultar Home Ahora</button>
+          </div>
+        </div>
+
+        <div id="home-banner" class="banner hidden"></div>
+        <div class="home-meta" id="home-meta"></div>
+
+        <div class="home-columns">
+          <div>
+            <h3>🎬 Películas</h3>
+            <div id="home-peliculas" class="cards-list"></div>
+          </div>
+          <div>
+            <h3>📺 Series</h3>
+            <div id="home-series" class="cards-list"></div>
+          </div>
+          <div>
+            <h3>⭐ Mi Lista (Favoritos)</h3>
+            <div id="home-favoritos" class="cards-list"></div>
+          </div>
+          <div>
+            <h3>▶ Continuar Viendo</h3>
+            <div id="home-viendo" class="cards-list"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
